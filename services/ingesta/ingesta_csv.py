@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from services.pedidos.cola import get_cola
 from services.pedidos.storage import subir_raw
+from services.pedidos.validacion import validar_contenido_csv, COLUMNAS_INGESTA_API
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("ingesta")
@@ -41,7 +42,8 @@ COLUMNAS_OBLIGATORIAS = {
 
 def validar_csv(ruta_csv: str) -> bytes:
     """
-    Valida que el archivo exista, no esté vacío y contenga las columnas requeridas.
+    Valida que el archivo exista, no esté vacío, contenga las columnas requeridas
+    y no incluya registros imposibles (envenenamiento de datos).
     Retorna el contenido en bytes listo para transferir a S3/MinIO.
     """
     path = Path(ruta_csv)
@@ -49,15 +51,7 @@ def validar_csv(ruta_csv: str) -> bytes:
         raise FileNotFoundError(f"El archivo {ruta_csv} no existe.")
 
     contenido = path.read_bytes()
-    if len(contenido) == 0:
-        raise ValueError("El archivo está vacío.")
-
-    df_test = pd.read_csv(path, nrows=5)
-    columnas_presentes = set(df_test.columns)
-    faltantes = COLUMNAS_OBLIGATORIAS - columnas_presentes
-    if faltantes:
-        raise ValueError(f"El CSV no contiene las columnas requeridas: {faltantes}")
-
+    validar_contenido_csv(contenido, columnas_requeridas=COLUMNAS_OBLIGATORIAS)
     return contenido
 
 

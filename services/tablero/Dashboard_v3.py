@@ -96,18 +96,23 @@ def clasificar_clientes(df_clientes: pd.DataFrame) -> pd.DataFrame:
 # ─── Datos locales de respaldo ────────────────────────────────────────────────
 
 def _generar_pronostico_local(dias: int = 7) -> dict:
-    """Genera datos ficticios de pronóstico cuando la API no está disponible."""
-    hoy    = datetime.today()
-    serie  = []
-    for i in range(dias):
-        media = 40 + 10 * (i % 3)
-        serie.append({
-            "dia":     i + 1,
-            "fecha":   (hoy + timedelta(days=i + 1)).strftime("%Y-%m-%d"),
-            "pedidos": media,
-            "ic_inf":  max(0, media - 8),
-            "ic_sup":  media + 8,
-        })
+    """Genera datos locales de respaldo solo para días operativos (martes a sábado)."""
+    cursor = datetime.today() + timedelta(days=1)
+    serie = []
+    dias_es = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
+    while len(serie) < dias:
+        if cursor.weekday() in {1, 2, 3, 4, 5}:  # martes a sábado
+            i = len(serie)
+            media = 40 + 10 * (i % 3)
+            serie.append({
+                "dia":        i + 1,
+                "fecha":      cursor.strftime("%Y-%m-%d"),
+                "dia_semana": dias_es[cursor.weekday()],
+                "pedidos":    media,
+                "ic_inf":     max(0, media - 8),
+                "ic_sup":     media + 8,
+            })
+        cursor += timedelta(days=1)
     return {"franja": "manana (local)", "dias": dias, "pronostico": serie}
 
 

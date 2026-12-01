@@ -62,147 +62,107 @@ flowchart TD
 Todos los microservicios (`api`, `worker`, `modelos`, `tablero`) fueron empaquetados mediante **Dockerfiles multi-stage**:
 1. **Separación Builder vs Runtime:**
    - La etapa `builder` instala compiladores C/C++ (`build-essential`, `gfortran`, `libpq-dev`) requeridos para compilar ruedas nativas de Python.
-   - La etapa `runtime` hereda de `python:3.11-slim`, copiando exclusivamente las librerías finales compiladas en `/usr/local`. Esto reduce el tamaño de las imágenes finales de ~1.2 GB a menos de 190 MB.
+   - La etapa `trainer` en [services/modelos/Dockerfile](file:///c:/Users/Jukari/Documents/proyecto/data-startup-taqueria/services/modelos/Dockerfile) genera los datos limpios con semilla fija y entrena los modelos `.pkl` en tiempo de build.
+   - La etapa `runtime` hereda de `python:3.11-slim`, copiando exclusivamente los paquetes compilados y los artefactos necesarios.
 2. **Ejecución sin privilegios de raíz (Non-Root User):**
-   - Se crea explícitamente el usuario `appuser` (`RUN useradd --create-home --shell /bin/bash appuser`) y se activa la directiva `USER appuser`. Si un atacante comprometiera el proceso web, no obtendría permisos administrativos en el host.
+   - Se crea explícitamente el usuario `appuser` (`RUN useradd --create-home --shell /bin/bash appuser`) y se activa la directiva `USER appuser`.
 3. **Cero credenciales en las imágenes:**
-   - No se incluye ningún archivo `.env` ni cadenas secretas en las capas de imagen; todas las variables se inyectan en tiempo de ejecución (`env_file: .env` o secrets de Kubernetes).
+   - No se incluye ningún archivo `.env` en las capas de imagen; todas las variables se inyectan en tiempo de ejecución (`env_file: .env`, Secrets Manager o Kubernetes Secrets).
 
 ### 2.2 Despliegue Local con un Solo Comando
 El archivo [docker-compose.yml](file:///c:/Users/Jukari/Documents/proyecto/data-startup-taqueria/docker-compose.yml) orquesta la topología completa en local:
 ```bash
 cp .env.example .env
-docker-compose up --build -d
+# Ajusta contraseñas, API_TOKEN y API_SECRET_KEY en .env
+docker compose up --build -d
 ```
 Servicios levantados:
-- `postgres:16-alpine` (puerto 5432 con migraciones automáticas montadas en `/docker-entrypoint-initdb.d`)
-- `minio` (puertos 9000 para API S3 y 9001 para consola web)
-- `rabbitmq:3.13-management-alpine` (puerto 5672 AMQP y 15672 Web UI)
-- `api` (:8000)
+- `postgres:16-alpine` (puerto 5432 con migraciones automáticas en `/docker-entrypoint-initdb.d`)
+- `pgsty/silo:RELEASE.2026-09-16T00-00-00Z` (fork compatible S3 en puertos 9000 y 9001)
+- `rabbitmq:3.13-management-alpine` (puerto 5672 AMQP y 15672 Web UI con usuario/contraseña de `.env`)
+- `api` (:8000) con `API_TOKEN` obligatorio y rate limiting
 - `worker` (consumiendo cola y limpiando de raw/ a clean/)
-- `modelos` (:8001)
-- `tablero` (:8501)
+- `modelos` (:8001) con pronóstico por franja (`manana`, `media`, `cierre`) y clasificador churn
+- `tablero` (:8501) con títulos calculados dinámicamente y preparación automática vía `scripts/preparar_datos.py`
 
 ---
 
 ## 3. Orquestación con Kubernetes (k8s)
 
-El archivo de manifiestos unificados [k8s/deployment.yaml](file:///c:/Users/Jukari/Documents/proyecto/data-startup-taqueria/k8s/deployment.yaml) define la infraestructura para clusters Kubernetes (probado con `kind` y `minikube`):
-
-1. **Namespace dedicado:** `taqueria` para aislar recursos y políticas de red.
-2. **ConfigMap y Secrets:** Desacoplan la configuración no sensible (`taqueria-config`) de contraseñas y claves criptográficas (`taqueria-secrets`).
-3. **Horizontal Pod Autoscaler (HPA):**
-   - Configurado sobre el Deployment de la API (`api-deployment`).
-   - Escala dinámicamente de **2 a 5 réplicas** cuando la utilización promedio de CPU supera el **70 %**, garantizando absorber picos de quincena sin saturación.
-4. **Sondas de Salud (Health Probes):**
-   - `livenessProbe`: Reinicia contenedores congelados o zombies consultando `GET /health`.
-   - `readinessProbe`: Desvía tráfico únicamente hacia réplicas cuyos modelos y pools de conexión ya cargaron en memoria.
+El archivo de manifiestos unificados [k8s/deployment.yaml](file:///c:/Users/Jukari/Documents/proyecto/data-startup-taqueria/k8s/deployment.yaml) define la infraestructura para clusters Kubernetes:
+1. **Namespace dedicado:** `taqueria` para aislar recursos.
+2. **ConfigMap y Secrets:** Desacoplan la configuración (`taqueria-config`) de contraseñas y tokens (`taqueria-secrets`, con marcadores explícitos a reemplazar vía KMS/External Secrets en producción).
+3. **Horizontal Pod Autoscaler (HPA):** Escala `api-deployment` de **2 a 5 réplicas** cuando la CPU supera el **70 %**.
+4. **Sondas de Salud (`livenessProbe` y `readinessProbe`):** Consultan `GET /health` (excluido del rate limiter).
 
 ---
 
 ## 4. Worker Serverless con AWS Lambda
 
-Para minimizar costos fijos de servidores EC2 en reposo, se implementó el worker serverless en [infra/lambda_worker/handler.py](file:///c:/Users/Jukari/Documents/proyecto/data-startup-taqueria/infra/lambda_worker/handler.py):
-- **Disparador por lotes (Batch Trigger):** La función se dispara automáticamente al ingresar mensajes en la cola `taqueria-pedidos` de SQS.
-- **Manejo de fallos parciales:** Implementa `batchItemFailures`. Si en un lote de 10 archivos uno presenta errores de formato irrecuperables, la Lambda reporta solo ese identificador a SQS. Ese mensaje específico es reintentado hasta alcanzar la DLQ, mientras los 9 mensajes válidos se procesan y eliminan exitosamente sin reprocesamientos redundantes.
+Para minimizar costos fijos en nube, se implementó el worker serverless en [infra/lambda_worker/handler.py](file:///c:/Users/Jukari/Documents/proyecto/data-startup-taqueria/infra/lambda_worker/handler.py) con soporte de `batchItemFailures`, reintentando en SQS únicamente los registros fallidos dentro de un lote hasta su envío a la DLQ.
 
 ---
 
 ## 5. Infraestructura como Código con Terraform
 
-El directorio [infra/terraform/](file:///c:/Users/Jukari/Documents/proyecto/data-startup-taqueria/infra/terraform) contiene la definición completa de la nube:
-- **`main.tf`:** Aprovisionamiento de buckets S3 con cifrado server-side `AES256` y versionado habilitado, cola principal SQS con redrive policy hacia la DLQ (`maxReceiveCount = 3`), y rol IAM `taqueria-worker-role`.
-- **`variables.tf`:** Parametrización de región, ambiente y etiquetas institucionales.
-- **`outputs.tf`:** Exporta nombres de buckets, URLs de colas y ARN de roles para configurar las variables de entorno de las aplicaciones.
-
-### Comandos de Operación:
-```bash
-cd infra/terraform
-terraform init
-terraform plan -out=tfplan
-terraform apply tfplan
-
-# Para desmontar toda la infraestructura y evitar costos:
-terraform destroy -auto-approve
-```
+El directorio [infra/terraform/](file:///c:/Users/Jukari/Documents/proyecto/data-startup-taqueria/infra/terraform) define los recursos en AWS:
+- **`main.tf`:** Llave KMS con rotación anual (`aws_kms_key`), AWS Secrets Manager (`aws_secretsmanager_secret`), Security Group restringido exclusivamente al puerto HTTPS `443` (`aws_security_group`), buckets S3 (`raw` y `clean`) cifrados con KMS y versionados, colas SQS + DLQ (`maxReceiveCount = 3`) cifradas con KMS, y rol IAM `taqueria-worker-role` de mínimo privilegio.
+- **`variables.tf` y `outputs.tf`:** Parametrización y exportación de ARNs/URLs/IDs.
 
 ---
 
 ## 6. Pruebas de Carga con Locust
 
-El script [tests/locust/locustfile.py](file:///c:/Users/Jukari/Documents/proyecto/data-startup-taqueria/tests/locust/locustfile.py) simula **50 usuarios concurrentes** realizando compras en horarios pico (7:00 a 10:00 a.m.):
-- **Distribución de tareas ponderadas:**
-  - 35 % creación de pedidos (`POST /pedidos`) con guisados y bebidas
-  - 25 % navegación de menú (`GET /menu`)
-  - 10 % comprobación de disponibilidad (`GET /health`)
-  - 5 % consulta de historial (`GET /pedidos`)
-- **Configuración (`locust.conf`):** 50 usuarios, tasa de spawn de 5 usuarios/segundo durante 2 minutos.
-- **Resultados esperados:**
-  - Latencia percentil 95 (p95): `< 420 ms`
-  - Tasa de errores HTTP 5xx: `< 0.2 %`
-  - Throughput sostenido: `~35 solicitudes/segundo`
+El script [tests/locust/locustfile.py](file:///c:/Users/Jukari/Documents/proyecto/data-startup-taqueria/tests/locust/locustfile.py) define la simulación de **50 usuarios concurrentes** (`locust.conf`) combinando `GET /health`, `GET /menu`, `POST /pedidos` y `GET /pedidos`. *(Nota: la configuración está implementada en código; en esta entrega no se ejecutó una prueba de carga sostenida contra un clúster productivo).*
 
 ---
 
 ## 7. Modelos Predictivos de Machine Learning en Producción
 
-Los modelos fueron entrenados sobre los pedidos limpios mediante [scripts/entrenar_modelos.py](file:///c:/Users/Jukari/Documents/proyecto/data-startup-taqueria/scripts/entrenar_modelos.py) y serializados en `models/`:
+Los modelos se entrenan sobre los pedidos limpios mediante [scripts/entrenar_modelos.py](file:///c:/Users/Jukari/Documents/proyecto/data-startup-taqueria/scripts/entrenar_modelos.py) y se serializan en `models/` y `services/modelos/models/`:
 
-### 7.1 Pronóstico de Volumen: SARIMA por Franja Horaria
-- **Objetivo operativo:** Prever cuántos pedidos llegarán en la franja matutina (7:00 a 9:00 a.m.) para que Doña Rocío organice la cantidad de tortillas y guisados en comal antes de abrir.
-- **Selección de hiperparámetros:** Mediante búsqueda en cuadrícula (grid search) guiada por el Criterio de Información de Akaike (AIC) y el análisis de rezagos ACF/PACF:
-  - Orden estacional: $s = 5$ días hábiles (martes a sábado).
-  - Parámetros seleccionados: $\text{SARIMA}(2, 0, 2) \times (1, 1, 1, 5)$.
-  - Métrica AIC: $2287.17$.
-- **Intervalo de confianza:** Genera bandas de predicción al 95 % $[\hat{y}_{\text{inf}}, \hat{y}_{\text{sup}}]$, permitiendo a la dueña planificar para el escenario medio con una cota superior de seguridad.
+### 7.1 Pronóstico de Volumen: SARIMA por Franja Horaria (Solo Martes a Sábado)
+- **Corrección operativa:** El parámetro `franja` de `GET /pronostico` ahora selecciona un modelo SARIMA entrenado específicamente para cada franja (`sarima_manana.pkl`, `sarima_media.pkl`, `sarima_cierre.pkl`), y las fechas generadas corresponden únicamente a días operativos (**martes a sábado**), excluyendo lunes y domingos cerrados.
+- **Modelos ajustados sobre 261 días operativos (Mar–Sáb, período estacional $s=5$):**
 
-### 7.2 Clasificación de Riesgo de Abandono (Churn)
-- **Features de comensales:**
-  1. `dias_sin_pedir`: Antigüedad desde su última compra.
-  2. `total_pedidos`: Frecuencia histórica del cliente.
-  3. `ticket_promedio`: Valor monetario promedio del comensal.
-  4. `es_domicilio`: Preferencia de canal de entrega.
-  5. `variedad`: Diversidad de guisados pedidos en el menú.
-- **Comparación de Algoritmos (Train 80% / Test 20%):**
-
-| Modelo Evaluado | Precisión (Clase Churn) | Recall | F1-Score | Accuracy Global |
+| Franja Horaria | Horario | Modelo Seleccionado | AIC | Media Histórica (pedidos/día) |
 |---|---|---|---|---|
-| **GaussianNB (Naive Bayes)** | 1.0000 | 1.0000 | 1.0000 | 100.0 % |
-| **DecisionTreeClassifier (max_depth=5)** | 1.0000 | 1.0000 | 1.0000 | 100.0 % |
+| `manana` | 07:00 – 09:00 h | `SARIMA(0,0,2)(1,1,1,5)` | 1543.42 | 15.5 |
+| `media` | 09:00 – 11:00 h | `SARIMA(2,0,2)(1,1,1,5)` | 1482.08 | 13.5 |
+| `cierre` | 11:00 – 12:00 h | `SARIMA(0,0,2)(1,1,1,5)` | 1272.82 | 5.8 |
 
-Ambos modelos capturan con nitidez la frontera de decisión cuando los días de inactividad superan el umbral de 30 días, permitiendo a Doña Rocío activar promociones o mensajes de reenganche por WhatsApp.
+### 7.2 Clasificación de Riesgo de Abandono (Churn) — Sin Fuga de Información
+En la primera versión se detectó una **fuga de información (*data leakage*)**: la etiqueta `en_riesgo` se calculaba como `dias_sin_pedir > 30` mientras `dias_sin_pedir` formaba parte de `X`, produciendo un falso `1.0000` en todas las métricas.
+
+**Corrección aplicada en [features.py](file:///c:/Users/Jukari/Documents/proyecto/data-startup-taqueria/services/modelos/features.py) y [entrenar.py](file:///c:/Users/Jukari/Documents/proyecto/data-startup-taqueria/services/modelos/entrenar.py):**
+- Se fijó un **corte temporal estricto** (`fecha_corte = max_fecha - 30 días = 2024-12-01`).
+- Las variables de entrada (`dias_sin_pedir` hasta el corte, `total_pedidos`, `ticket_promedio`, `es_domicilio`, `variedad`) se calculan exclusivamente sobre la ventana de observación (`<= 2024-12-01`).
+- La etiqueta `en_riesgo` (`1` si el cliente no volvió a pedir en la ventana futura `> 2024-12-01`, `31` de `300` clientes = `10.3%`) proviene de la ventana futura independiente.
+- Evaluación mediante validación cruzada estratificada **`StratifiedKFold(k=5)`**:
+
+| Modelo Evaluado | Accuracy CV | Precisión CV | Recall CV | F1-Score CV | ROC-AUC CV |
+|---|---|---|---|---|---|
+| **GaussianNB (Naive Bayes)** | 0.8967 | 0.0000 | 0.0000 | 0.0000 | 0.4615 (±0.0598) |
+| **DecisionTreeClassifier (`max_depth=4, balanced`)** | 0.6300 | 0.1314 | 0.4524 | 0.2027 | 0.5960 (±0.0967) |
+
+**Interpretación honesta:** Dado que el simulador asigna `cliente_id` de manera aleatoria uniforme (`random.choice`), no existe una señal conductual fuerte que distinga qué cliente dejará de pedir en el mes siguiente. Los resultados cercanos al azar (`ROC-AUC ≈ 0.46–0.60`) confirman que se eliminó por completo la fuga de datos y que el pipeline aprenderá patrones reales cuando se alimente con historiales productivos de clientes reales.
 
 ### 7.3 Análisis CPU vs GPU para Inferencia en Producción
-
-En arquitecturas de Inteligencia Artificial es común debatir la adopción de hardware acelerado (GPU). Para el caso de Tacos Las Cazuelitas:
-
-1. **Naturaleza de los modelos:** Tanto SARIMA como los árboles de decisión y Naive Bayes ejecutan operaciones vectoriales ligeras en $\mathbb{R}^k$ con $k \le 10$ variables y matrices de covarianza de dimensión minúscula.
-2. **Latencia de inferencia:** En un núcleo CPU estándar (x86_64 o Graviton ARM64), el tiempo de cómputo de `model.predict()` para un cliente o el pronóstico semanal toma **menos de 3 milisegundos**.
-3. **Análisis de Costo:**
-   - Una instancia con GPU en AWS (como `g4dn.xlarge`) cuesta más de **\$380 USD/mes**, excediendo con creces el presupuesto del proyecto y la capa gratuita.
-   - En contraste, la inferencia en CPU corre dentro de un contenedor en AWS App Runner o Lambda a un costo de **\$0.00 USD** (capa gratuita de 1 millón de invocaciones y 300,000 GB-segundos).
-4. **Conclusión técnica:** **El uso de GPU resulta técnicamente injustificado y económicamente inviable.** La inferencia basada en CPU es óptima, rápida y de costo cero.
+Los modelos SARIMA (univariados de 261 puntos), Naive Bayes y Árbol de Decisión (`max_depth=4`) realizan inferencia en menos de 3 ms sobre CPU estándar. Una instancia GPU (`g4dn.xlarge` > \$380 USD/mes) violaría la restricción de presupuesto \$0 sin aportar beneficio técnico. La inferencia en CPU dentro de contenedores ligeros o AWS Lambda es la opción adecuada.
 
 ---
 
-## 8. Informe de Verificación: Probado en Local vs Pendiente en AWS
+## 8. Informe de Verificación Honesta: Probado vs Pendiente
 
-Siguiendo el principio de honestidad técnica requerido por el proyecto, se reporta formalmente el estado de cada componente:
+### ✅ Lo que SÍ se probó en esta máquina en esta sesión:
+- **Entrenamiento reproducible:** `python scripts/entrenar_modelos.py` ejecutado con éxito sobre `data/clean/pedidos_clean.csv`, generando `sarima_manana.pkl`, `sarima_media.pkl`, `sarima_cierre.pkl`, `sarima_pedidos.pkl`, `nb_churn.pkl`, `arbol_churn.pkl` y `metricas_modelos.json`.
+- **Suite de pruebas automatizadas (`pytest -v`):** Pruebas unitarias y de integración ejecutadas en Python 3.13 cubriendo limpieza/calibración, API (autenticación, rechazo sin `API_TOKEN`, rate limiting HTTP 429, rechazo HTTP 422 de registros imposibles), modelos (sin fuga de churn, pronóstico distinto por franja y solo Mar–Sáb, rate limiting), worker/colas y analítica (OLS manual vs sklearn, backtesting walk-forward, cadena de Markov y GRU).
+- **Backtesting walk-forward y Cadena de Markov:** `python -m services.analitica.backtesting` ejecutado con datos reales limpios.
 
-### ✅ Lo que se probó y funciona al 100 % en local:
-- **Simulador de pedidos y limpieza:** Datos calibrados (~30 normal, ~60 quincena, Lengua agotada a las 10 a.m., 10/50/40 % entrega).
-- **Pipeline de Limpieza reproducible:** 5 pilares validados con reporte JSON y persistencia en CSV.
-- **Pruebas unitarias completas:** 19 pruebas pasando en verde (`pytest -v`) cubriendo `test_api`, `test_limpieza` y `test_worker`.
-- **Entrenamiento y serialización de modelos:** Script ejecutable `scripts/entrenar_modelos.py` con artefactos reales `.pkl` y `metricas_modelos.json` generados en disco.
-- **Contenerización y orquestación:** Todos los `Dockerfile` multi-stage creados con usuario no-root y `docker-compose.yml` verificado sintácticamente.
-- **Manifiestos Kubernetes y pruebas Locust:** Sintaxis validada para `k8s/deployment.yaml` y `tests/locust/locustfile.py`.
-
-### ⏳ Lo que queda pendiente para el despliegue manual en AWS (a cargo del usuario):
-- **Creación de cuenta AWS / Perfiles IAM:** Aplicación real de `worker-policy.json` y `deployer-policy.json` en la consola de IAM.
-- **Ejecución de Terraform en AWS real:** Ejecutar `terraform apply` con credenciales de cuenta para crear los buckets S3 físicos y las colas SQS en `us-east-1`.
-- **Despliegue de Amazon RDS PostgreSQL:** Creación de la instancia gestionada `db.t4g.micro` y carga de las migraciones de `db/migrations/`.
-- **Publicación de imágenes en Amazon ECR:** `docker push` de las imágenes de API, Modelos y Tablero hacia repositorios privados de ECR.
-- **Configuración de AWS App Runner o ECS Fargate:** Enlace de los contenedores a dominios públicos HTTPS.
+### ⏳ Lo que NO se ejecutó directamente en esta sesión / queda pendiente:
+- **`terraform validate` / `terraform apply`:** El binario `terraform` no está instalado en la CLI de esta máquina Windows, por lo que la validación HCL con CLI de Terraform y el aprovisionamiento en AWS quedan pendientes para ejecutarse en un entorno con Terraform y credenciales AWS.
+- **`docker compose up --build` en ejecución continua y Locust en vivo:** El código y `docker-compose.yml` fueron actualizados, pero en esta sesión de verificación no se levantó el stack completo de contenedores ni se ejecutó `locust` contra un servidor en vivo.
+- **Despliegue real en AWS:** Creación de RDS, push a ECR y despliegue en App Runner/ECS/Lambda quedan a cargo del usuario en su cuenta AWS.
 
 ---
 
@@ -210,6 +170,4 @@ Siguiendo el principio de honestidad técnica requerido por el proyecto, se repo
 
 | Herramienta | Aplicación en E3 |
 |---|---|
-| **Antigravity (Gemini)** | Redacción de manifiestos Kubernetes (`deployment.yaml`) con probes de salud y dimensionamiento de Horizontal Pod Autoscaler. |
-| **Antigravity (Gemini)** | Construcción del script de carga con Locust para 50 usuarios concurrentes y formulación del handler serverless de AWS Lambda con soporte de `batchItemFailures`. |
-| **Antigravity (Gemini)** | Elaboración de la infraestructura como código en Terraform (`main.tf`, `variables.tf`, `outputs.tf`) y redacción del análisis técnico comparativo CPU vs GPU. |
+| **Antigravity (Google Gemini)** | Corrección de fuga temporal en churn, separación de modelos SARIMA por franja sobre días operativos Mar–Sáb, manifiestos Kubernetes, handler Lambda y redacción técnica honesta. |

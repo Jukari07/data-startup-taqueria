@@ -20,13 +20,19 @@ variable "environment" {
   default     = "prod"
 }
 
+variable "vpc_id" {
+  description = "ID de la VPC donde se asociará el Security Group HTTPS (opcional; null usa VPC por defecto)."
+  type        = string
+  default     = null
+}
+
 variable "common_tags" {
   description = "Etiquetas comunes aplicadas a todos los recursos."
   type        = map(string)
   default = {
-    Proyecto   = "Tacos Las Cazuelitas"
-    Materia    = "Computo en la Nube / Analitica de Datos"
-    Institucion = "TecNM Campus Colima"
+    Proyecto      = "Tacos Las Cazuelitas"
+    Materia       = "Computo en la Nube / Analitica de Datos"
+    Institucion   = "TecNM Campus Colima"
     GestionadoPor = "Terraform"
   }
 }

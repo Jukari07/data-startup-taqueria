@@ -1,27 +1,22 @@
 # =============================================================
 # docker-compose.yml — Tacos Las Cazuelitas
-# Orquesta todos los servicios del proyecto en local.
+# Orquesta todos los servicios del proyecto.
 # Uso: docker-compose up --build
-# Requiere: archivo .env configurado (cp .env.example .env)
-#
-# IMPORTANTE — Variables de red vs. variables locales:
-#   El archivo .env.example usa localhost para desarrollo sin Docker.
-#   Las variables de entorno definidas aquí dentro de cada servicio
-#   SOBREESCRIBEN las del .env, apuntando a los nombres de servicio
-#   internos de Docker (minio, rabbitmq, postgres) que sólo existen
-#   dentro de la red docker-compose.
+# Requiere: archivo .env configurado.
 # =============================================================
 
 services:
 
-  # ── Base de datos relacional ─────────────────────────────────
+  # -----------------------------------------------------------
+  # BASE DE DATOS
+  # -----------------------------------------------------------
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
     env_file: .env
     environment:
-      POSTGRES_DB:       ${POSTGRES_DB:?Configura POSTGRES_DB en .env}
-      POSTGRES_USER:     ${POSTGRES_USER:?Configura POSTGRES_USER en .env}
+      POSTGRES_DB: ${POSTGRES_DB:?Configura POSTGRES_DB en .env}
+      POSTGRES_USER: ${POSTGRES_USER:?Configura POSTGRES_USER en .env}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Configura POSTGRES_PASSWORD en .env}
     volumes:
       - postgres_data:/var/lib/postgresql/data
@@ -35,37 +30,44 @@ services:
       retries: 5
       start_period: 20s
 
-  # ── Almacenamiento de objetos compatible con S3 (pgsty/silo) ─
+  # -----------------------------------------------------------
+  # ALMACENAMIENTO DE OBJETOS
+  # -----------------------------------------------------------
   minio:
     image: pgsty/silo:RELEASE.2026-09-16T00-00-00Z
     restart: unless-stopped
     env_file: .env
     environment:
-      MINIO_ROOT_USER:     ${MINIO_ACCESS_KEY:?Configura MINIO_ACCESS_KEY en .env}
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:?Configura MINIO_ACCESS_KEY en .env}
       MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:?Configura MINIO_SECRET_KEY en .env}
     command: server /data --console-address ":9001"
     volumes:
       - minio_data:/data
     ports:
-      - "9000:9000"   # API S3
-      - "9001:9001"   # Consola web
+      - "9000:9000"
+      - "9001:9001"
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      test: ["CMD", "silo", "healthcheck", "ready"]
       interval: 15s
       timeout: 5s
       retries: 5
       start_period: 20s
 
-  # ── Broker de mensajes ───────────────────────────────────────
+  # -----------------------------------------------------------
+  # COLA DE MENSAJES
+  # -----------------------------------------------------------
   rabbitmq:
     image: rabbitmq:3.13-management-alpine
     restart: unless-stopped
     env_file: .env
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:?Configura RABBITMQ_USER en .env}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?Configura RABBITMQ_PASSWORD en .env}
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
     ports:
-      - "5672:5672"    # AMQP
-      - "15672:15672"  # Interfaz web de administración
+      - "5672:5672"
+      - "15672:15672"
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "ping"]
       interval: 15s
@@ -73,21 +75,24 @@ services:
       retries: 5
       start_period: 30s
 
-  # ── API de pedidos (FastAPI) ──────────────────────────────────
+  # -----------------------------------------------------------
+  # API DE PEDIDOS
+  # -----------------------------------------------------------
   api:
     build:
       context: .
       dockerfile: services/pedidos/Dockerfile
     restart: unless-stopped
     env_file: .env
-    # Sobrescribe localhost por nombres de servicio Docker internos:
     environment:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
       MINIO_ENDPOINT: http://minio:9000
-      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY}
-      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
-      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:?Configura MINIO_ACCESS_KEY en .env}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?Configura MINIO_SECRET_KEY en .env}
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:?Configura RABBITMQ_USER en .env}:${RABBITMQ_PASSWORD:?Configura RABBITMQ_PASSWORD en .env}@rabbitmq:5672/
+      API_TOKEN: ${API_TOKEN:?Configura API_TOKEN en .env}
+      API_SECRET_KEY: ${API_SECRET_KEY:?Configura API_SECRET_KEY en .env}
     ports:
       - "8000:8000"
     depends_on:
@@ -98,21 +103,22 @@ services:
       minio:
         condition: service_healthy
 
-  # ── Worker de procesamiento asíncrono ─────────────────────────
+  # -----------------------------------------------------------
+  # WORKER DE PROCESAMIENTO
+  # -----------------------------------------------------------
   worker:
     build:
       context: .
       dockerfile: services/worker/Dockerfile
     restart: unless-stopped
     env_file: .env
-    # Sobrescribe localhost por nombres de servicio Docker internos:
     environment:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
       MINIO_ENDPOINT: http://minio:9000
-      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY}
-      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
-      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:?Configura MINIO_ACCESS_KEY en .env}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?Configura MINIO_SECRET_KEY en .env}
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:?Configura RABBITMQ_USER en .env}:${RABBITMQ_PASSWORD:?Configura RABBITMQ_PASSWORD en .env}@rabbitmq:5672/
     depends_on:
       postgres:
         condition: service_healthy
@@ -121,7 +127,9 @@ services:
       minio:
         condition: service_healthy
 
-  # ── Servicio de modelos predictivos ──────────────────────────
+  # -----------------------------------------------------------
+  # SERVICIO DE MODELOS
+  # -----------------------------------------------------------
   modelos:
     build:
       context: .
@@ -137,20 +145,22 @@ services:
       postgres:
         condition: service_healthy
 
-  # ── Tablero de analítica (Streamlit) ─────────────────────────
+  # -----------------------------------------------------------
+  # TABLERO DE ANALÍTICA
+  # -----------------------------------------------------------
   tablero:
     build:
       context: .
       dockerfile: services/tablero/Dockerfile
     restart: unless-stopped
     env_file: .env
-    # Sobrescribe localhost por nombres de servicio Docker internos:
     environment:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
       MINIO_ENDPOINT: http://minio:9000
-      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY}
-      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:?Configura MINIO_ACCESS_KEY en .env}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?Configura MINIO_SECRET_KEY en .env}
+      MODELOS_API_URL: http://modelos:8001
     ports:
       - "8501:8501"
     depends_on:
@@ -159,7 +169,9 @@ services:
       minio:
         condition: service_healthy
 
-# ── Volúmenes persistentes ────────────────────────────────────
+# -------------------------------------------------------------
+# VOLÚMENES PERSISTENTES
+# -------------------------------------------------------------
 volumes:
   postgres_data:
     driver: local

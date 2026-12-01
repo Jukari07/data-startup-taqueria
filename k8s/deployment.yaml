@@ -22,7 +22,6 @@ data:
   ENV: "production"
   AWS_REGION: "us-east-1"
   QUEUE_BACKEND: "rabbitmq"
-  RABBITMQ_URL: "amqp://guest:guest@rabbitmq-service:5672/"
   POSTGRES_HOST: "postgres-service"
   POSTGRES_PORT: "5432"
   POSTGRES_DB: "taqueria"
@@ -32,7 +31,7 @@ data:
   MODELOS_API_URL: "http://modelos-service:8001"
 
 ---
-# ── Secretos de la aplicación (plantilla para producción) ───────────────────────
+# ── Secretos de la aplicación (plantilla para producción; reemplazar vía External Secrets/KMS) ──
 apiVersion: v1
 kind: Secret
 metadata:
@@ -41,11 +40,12 @@ metadata:
 type: Opaque
 stringData:
   POSTGRES_USER: "taqueria_user"
-  POSTGRES_PASSWORD: "PasswordSeguro123!"
+  POSTGRES_PASSWORD: "REEMPLAZAR_CON_SECRETO_REAL"
+  RABBITMQ_URL: "amqp://taqueria_user:REEMPLAZAR_CON_SECRETO_REAL@rabbitmq-service:5672/"
   MINIO_ACCESS_KEY: "minioadmin"
-  MINIO_SECRET_KEY: "miniopassword123"
-  API_SECRET_KEY: "cazuelitas_jwt_super_secreto_key_2024"
-  API_TOKEN: "token_ingesta_secreto_cazuelitas"
+  MINIO_SECRET_KEY: "REEMPLAZAR_CON_SECRETO_REAL"
+  API_SECRET_KEY: "REEMPLAZAR_CON_SECRETO_REAL"
+  API_TOKEN: "REEMPLAZAR_CON_SECRETO_REAL"
 
 ---
 # ── Deployment: API de Pedidos (FastAPI) ───────────────────────────────────────

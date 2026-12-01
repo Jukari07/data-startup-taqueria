@@ -118,7 +118,7 @@ streamlit run streamlit_app.py
 > |---|---|---|
 > | `POSTGRES_HOST` | `localhost` | `postgres` |
 > | `MINIO_ENDPOINT` | `http://localhost:9000` | `http://minio:9000` |
-> | `RABBITMQ_URL` | `amqp://guest:guest@localhost:5672/` | `amqp://guest:guest@rabbitmq:5672/` |
+> | `RABBITMQ_URL` | `amqp://taqueria:cambia_esto@localhost:5672/` | `amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq:5672/` |
 >
 > **Nunca cambies** el `.env.example` a nombres de servicio: está pensado para uso local sin Docker.
 

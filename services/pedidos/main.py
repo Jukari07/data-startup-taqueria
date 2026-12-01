@@ -1,24 +1,101 @@
 """
 API FastAPI para "Las Cazuelitas" - Plataforma de pedidos en línea para taquería.
-Incluye autenticación JWT, gestión de menú, pedidos, ingesta CSV y health check.
+Incluye autenticación JWT, gestión de menú, pedidos, ingesta CSV con validación
+anti-envenenamiento, rate limiting por IP y health check.
 """
 
 import csv
+import hmac
 import io
 import os
+import threading
+import time
 import uuid
-from datetime import datetime, timedelta
-from typing import List, Optional
+from collections import defaultdict, deque
+from datetime import datetime, timezone, timedelta
+from typing import Deque, Dict, List, Optional
 
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile, status
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile, status
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
 from passlib.context import CryptContext
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, Field
 
 from services.pedidos.db import get_connection
 from services.pedidos.cola import get_cola
 from services.pedidos.storage import subir_raw, asegurar_buckets
+from services.pedidos.validacion import validar_contenido_csv
+
+
+# ---------------------------------------------------------------------------
+# Validación estricta de secretos obligatorios al arrancar
+# ---------------------------------------------------------------------------
+PLACEHOLDERS_INSEGUROS = {
+    "",
+    "CAMBIA_ESTO_EN_PRODUCCION",
+    "token_ingesta_secreto_cazuelitas",
+}
+
+
+def obtener_secreto_obligatorio(nombre_var: str) -> str:
+    """
+    Lee una variable de entorno secreta obligatoria.
+    Impide que la API arranque si la variable falta, está vacía o usa
+    valores placeholder inseguros de fábrica.
+    """
+    valor = (os.getenv(nombre_var) or "").strip()
+    if not valor or valor in PLACEHOLDERS_INSEGUROS:
+        raise RuntimeError(
+            f"Configuración insegura: la variable de entorno '{nombre_var}' "
+            f"debe estar definida para poder iniciar la API."
+        )
+    return valor
+
+
+# Tokens obligatorios: la API no arranca si API_TOKEN o API_SECRET_KEY faltan
+API_TOKEN = obtener_secreto_obligatorio("API_TOKEN")
+JWT_SECRET = obtener_secreto_obligatorio("API_SECRET_KEY")
+JWT_ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
+JWT_EXPIRE_MINUTES = int(os.getenv("JWT_EXPIRE_MINUTES", "60"))
+
+
+# ---------------------------------------------------------------------------
+# Rate Limiter en memoria (ventana deslizante por IP)
+# ---------------------------------------------------------------------------
+class RateLimiter:
+    """Limitador de tasa por IP con ventana deslizante y bloqueo thread-safe."""
+
+    def __init__(self, max_requests: int = 60, window_seconds: int = 60):
+        self.max_requests = max_requests
+        self.window_seconds = window_seconds
+        self._registros: Dict[str, Deque[float]] = defaultdict(deque)
+        self._lock = threading.Lock()
+
+    def permitir(self, clave: str) -> tuple[bool, int]:
+        """
+        Evalúa si la IP puede realizar otra petición.
+        Retorna (permitido, segundos_espera_retry_after).
+        """
+        ahora = time.monotonic()
+        limite_inferior = ahora - self.window_seconds
+        with self._lock:
+            cola = self._registros[clave]
+            while cola and cola[0] <= limite_inferior:
+                cola.popleft()
+
+            if len(cola) >= self.max_requests:
+                espera = max(1, int(cola[0] + self.window_seconds - ahora) + 1)
+                return False, espera
+
+            cola.append(ahora)
+            return True, 0
+
+    def resetear(self) -> None:
+        """Limpia el historial de peticiones (útil en pruebas automatizadas)."""
+        with self._lock:
+            self._registros.clear()
+
 
 # ---------------------------------------------------------------------------
 # Configuración de la aplicación
@@ -28,34 +105,61 @@ app = FastAPI(
     description="API para gestión de pedidos de la taquería Las Cazuelitas. "
                 "Permite registro/login de usuarios, consulta del menú, creación "
                 "y seguimiento de pedidos, e ingesta masiva de pedidos via CSV.",
-    version="2.0.0",
+    version="2.1.0",
 )
+
+RATE_LIMIT_REQUESTS = int(os.getenv("RATE_LIMIT_REQUESTS", "60"))
+RATE_LIMIT_WINDOW_SECONDS = int(os.getenv("RATE_LIMIT_WINDOW_SECONDS", "60"))
+app.state.rate_limiter = RateLimiter(
+    max_requests=RATE_LIMIT_REQUESTS,
+    window_seconds=RATE_LIMIT_WINDOW_SECONDS,
+)
+
+
+@app.middleware("http")
+async def middleware_rate_limit(request: Request, call_next):
+    """
+    Limita peticiones por IP cliente en rutas de negocio/autenticación.
+    Excluye /health para no bloquear sondas de Docker o Kubernetes.
+    """
+    if request.url.path == "/health":
+        return await call_next(request)
+
+    ip_forwarded = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+    ip_cliente = ip_forwarded or (request.client.host if request.client else "desconocido")
+
+    permitido, retry_after = request.app.state.rate_limiter.permitir(ip_cliente)
+    if not permitido:
+        return JSONResponse(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            content={
+                "detail": (
+                    "Demasiadas peticiones desde esta dirección IP. "
+                    "Intenta nuevamente en unos segundos."
+                )
+            },
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    return await call_next(request)
 
 
 @app.on_event("startup")
 def al_iniciar_api():
-    """Asegura de forma idempotente que los buckets raw y clean existan al arrancar la API."""
+    """Verifica secretos y asegura buckets raw/clean de forma idempotente."""
+    obtener_secreto_obligatorio("API_TOKEN")
+    obtener_secreto_obligatorio("API_SECRET_KEY")
     try:
         asegurar_buckets()
     except Exception as exc:
         print(f"[api] Advertencia al verificar/crear buckets de almacenamiento: {exc}")
 
+
 # ---------------------------------------------------------------------------
 # Seguridad: bcrypt + JWT
 # ---------------------------------------------------------------------------
-# Contexto de hashing de contraseñas usando bcrypt
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
-
-# Esquema de autenticación HTTP Bearer (extrae el token del header Authorization)
 security = HTTPBearer()
-
-# Clave secreta para firmar los tokens JWT (debe estar en variable de entorno)
-JWT_SECRET = os.getenv("API_SECRET_KEY", "CAMBIA_ESTO_EN_PRODUCCION")
-JWT_ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
-JWT_EXPIRE_MINUTES = int(os.getenv("JWT_EXPIRE_MINUTES", "60"))
-
-# Token de API para el endpoint de ingesta masiva
-API_TOKEN = os.getenv("API_TOKEN", "CAMBIA_ESTO_EN_PRODUCCION")
 
 
 # ---------------------------------------------------------------------------
@@ -64,15 +168,15 @@ API_TOKEN = os.getenv("API_TOKEN", "CAMBIA_ESTO_EN_PRODUCCION")
 
 class ItemPedido(BaseModel):
     """Representa un ítem dentro de un pedido."""
-    producto_id: int
-    cantidad: int
+    producto_id: int = Field(..., gt=0)
+    cantidad: int = Field(..., ge=1, le=100)
     salsa: str  # 'verde', 'roja' o 'sin_salsa'
 
 
 class CrearPedido(BaseModel):
     """Cuerpo de la solicitud para crear un nuevo pedido."""
     tipo_entrega: str          # 'llevar', 'aqui' o 'domicilio'
-    notas: Optional[str] = None
+    notas: Optional[str] = Field(default=None, max_length=300)
     items: List[ItemPedido]
 
 
@@ -106,7 +210,7 @@ def crear_token_jwt(data: dict) -> str:
     El token expira según JWT_EXPIRE_MINUTES.
     """
     payload = data.copy()
-    expiracion = datetime.utcnow() + timedelta(minutes=JWT_EXPIRE_MINUTES)
+    expiracion = datetime.now(timezone.utc) + timedelta(minutes=JWT_EXPIRE_MINUTES)
     payload.update({"exp": expiracion})
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
 
@@ -159,14 +263,12 @@ def registro(nombre: str, email: str, password: str):
 
     with get_connection() as conn:
         with conn.cursor() as cur:
-            # Verificar si el email ya está registrado
             cur.execute("SELECT id FROM usuarios WHERE email = %s", (email,))
             if cur.fetchone():
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail="Ya existe un usuario con ese correo electrónico.",
                 )
-            # Insertar el nuevo usuario con rol 'cliente' por defecto
             cur.execute(
                 """
                 INSERT INTO usuarios (id, nombre, email, password_hash, rol)
@@ -248,7 +350,6 @@ def crear_pedido(
     - Serializa el pedido a CSV y lo sube a MinIO (zona raw/).
     - Publica un mensaje en la cola de procesamiento.
     """
-    # Validar tipo de entrega
     tipos_validos = {"llevar", "aqui", "domicilio"}
     if pedido.tipo_entrega not in tipos_validos:
         raise HTTPException(
@@ -256,7 +357,6 @@ def crear_pedido(
             detail=f"tipo_entrega debe ser uno de: {tipos_validos}",
         )
 
-    # Validar que venga al menos un ítem
     if not pedido.items:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -271,13 +371,11 @@ def crear_pedido(
     with get_connection() as conn:
         with conn.cursor() as cur:
             for item in pedido.items:
-                # Validar salsa
                 if item.salsa not in salsas_validas:
                     raise HTTPException(
                         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                         detail=f"Salsa '{item.salsa}' inválida. Opciones: {salsas_validas}",
                     )
-                # Validar que el producto exista y esté activo
                 cur.execute(
                     "SELECT precio_unitario FROM productos WHERE id = %s AND activo = TRUE",
                     (item.producto_id,),
@@ -295,7 +393,6 @@ def crear_pedido(
                     (pedido_id, item.producto_id, item.salsa, item.cantidad, precio, subtotal)
                 )
 
-            # Insertar el pedido principal
             cur.execute(
                 """
                 INSERT INTO pedidos (pedido_id, cliente_id, tipo_entrega, estado, notas, total)
@@ -303,7 +400,6 @@ def crear_pedido(
                 """,
                 (pedido_id, current_user["sub"], pedido.tipo_entrega, pedido.notas, total),
             )
-            # Insertar el detalle del pedido
             for detalle in detalles_para_insertar:
                 cur.execute(
                     """
@@ -315,7 +411,6 @@ def crear_pedido(
                 )
         conn.commit()
 
-    # Serializar el pedido a CSV y subir a MinIO zona raw/
     buffer = io.StringIO()
     writer = csv.writer(buffer)
     writer.writerow(["pedido_id", "producto_id", "cantidad", "salsa", "precio_unitario", "subtotal"])
@@ -324,14 +419,13 @@ def crear_pedido(
     nombre_csv = f"pedidos_{pedido_id}.csv"
     path_raw = subir_raw(buffer.getvalue().encode("utf-8"), nombre_csv)
 
-    # Publicar en la cola para que el worker procese el pedido
     cola = get_cola()
     try:
         cola.publicar({
             "pedido_id": pedido_id,
             "path_raw": path_raw,
             "cliente_id": current_user["sub"],
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
         })
     finally:
         cola.cerrar()
@@ -369,7 +463,6 @@ def obtener_pedido(pedido_id: str, current_user: dict = Depends(get_current_user
             detail="Pedido no encontrado.",
         )
 
-    # Verificar que el usuario sea el dueño o admin
     es_admin = current_user.get("rol") == "admin"
     es_dueno = str(fila[1]) == current_user["sub"]
     if not es_admin and not es_dueno:
@@ -416,7 +509,6 @@ def listar_pedidos(
             columnas = [desc[0] for desc in cur.description]
             pedidos = [dict(zip(columnas, fila)) for fila in cur.fetchall()]
 
-    # Convertir tipos no serializables
     for p in pedidos:
         if p.get("fecha_hora"):
             p["fecha_hora"] = p["fecha_hora"].isoformat()
@@ -428,7 +520,7 @@ def listar_pedidos(
         "pagina": pagina,
         "por_pagina": por_pagina,
         "total": total_pedidos,
-        "paginas_totales": -(-total_pedidos // por_pagina),  # Ceil division
+        "paginas_totales": -(-total_pedidos // por_pagina),
     }
 
 
@@ -439,47 +531,36 @@ async def ingestar_csv(
 ):
     """
     Acepta un archivo CSV multipart y lo procesa para ingesta masiva.
-    - Requiere token de API en el header X-API-Token.
-    - Valida las columnas requeridas.
-    - Sube el CSV a MinIO zona raw/.
-    - Publica un mensaje en la cola para procesamiento.
+    - Requiere token de API válido en el header X-API-Token (comparación en tiempo constante).
+    - Valida columnas requeridas y rechaza registros imposibles (precios negativos,
+      cantidades <= 0 o > 100, fechas fuera de rango, inyección de fórmulas CSV, etc.).
+    - Sube el CSV a MinIO zona raw/ y publica un mensaje en la cola.
     """
-    # Validar token de API
-    if x_api_token != API_TOKEN:
+    token_esperado = os.getenv("API_TOKEN", API_TOKEN)
+    if not hmac.compare_digest(x_api_token, token_esperado):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token de API inválido.",
         )
 
-    # Leer y validar el contenido del CSV
     contenido = await archivo.read()
     try:
-        texto = contenido.decode("utf-8")
-        reader = csv.DictReader(io.StringIO(texto))
-        columnas_requeridas = {"pedido_id", "producto_id", "cantidad", "salsa"}
-        if not columnas_requeridas.issubset(set(reader.fieldnames or [])):
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=f"El CSV debe contener las columnas: {columnas_requeridas}. "
-                       f"Columnas encontradas: {reader.fieldnames}",
-            )
-    except UnicodeDecodeError:
+        resumen = validar_contenido_csv(contenido)
+    except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="El archivo debe estar codificado en UTF-8.",
-        )
+            detail=str(exc),
+        ) from exc
 
-    # Subir a MinIO zona raw/
     nombre_csv = f"ingesta_{uuid.uuid4()}.csv"
     path_raw = subir_raw(contenido, nombre_csv)
 
-    # Publicar en la cola
     cola = get_cola()
     try:
         cola.publicar({
             "tipo": "ingesta_masiva",
             "path_raw": path_raw,
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
         })
     finally:
         cola.cerrar()
@@ -487,7 +568,7 @@ async def ingestar_csv(
     return {
         "mensaje": "CSV recibido y enviado a procesamiento.",
         "path": path_raw,
-        "filas_detectadas": sum(1 for _ in csv.DictReader(io.StringIO(texto))),
+        "filas_detectadas": resumen["filas_detectadas"],
     }
 
 
@@ -501,4 +582,4 @@ def health():
     Verifica que la API esté en funcionamiento.
     No requiere autenticación. Usado por Docker y load balancers.
     """
-    return {"status": "ok", "version": "2.0.0", "servicio": "Las Cazuelitas API"}
+    return {"status": "ok", "version": "2.1.0", "servicio": "Las Cazuelitas API"}

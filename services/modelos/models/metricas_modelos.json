@@ -1,34 +1,111 @@
 {
-  "NaiveBayes": {
-    "precision": 1.0,
-    "recall": 1.0,
-    "f1": 1.0,
-    "accuracy": 1.0,
-    "confusion_matrix": [
-      [
-        54,
-        0
-      ],
-      [
-        0,
-        6
+  "churn": {
+    "NaiveBayes": {
+      "evaluacion": "StratifiedKFold(k=5) sin fuga temporal",
+      "precision_cv": 0.0,
+      "recall_cv": 0.0,
+      "f1_cv": 0.0,
+      "accuracy_cv": 0.8967,
+      "roc_auc_cv": 0.4615,
+      "roc_auc_std": 0.0598,
+      "confusion_matrix_holdout": [
+        [
+          54,
+          0
+        ],
+        [
+          6,
+          0
+        ]
       ]
-    ]
+    },
+    "ArbolDecision": {
+      "evaluacion": "StratifiedKFold(k=5) sin fuga temporal",
+      "precision_cv": 0.1314,
+      "recall_cv": 0.4524,
+      "f1_cv": 0.2027,
+      "accuracy_cv": 0.63,
+      "roc_auc_cv": 0.596,
+      "roc_auc_std": 0.0967,
+      "confusion_matrix_holdout": [
+        [
+          32,
+          22
+        ],
+        [
+          2,
+          4
+        ]
+      ]
+    }
   },
-  "ArbolDecision": {
-    "precision": 1.0,
-    "recall": 1.0,
-    "f1": 1.0,
-    "accuracy": 1.0,
-    "confusion_matrix": [
-      [
-        54,
-        0
-      ],
-      [
+  "sarima_por_franja": {
+    "manana": {
+      "order": [
         0,
-        6
+        0,
+        2
+      ],
+      "seasonal_order": [
+        1,
+        1,
+        1,
+        5
+      ],
+      "aic": 1543.42,
+      "media_historica_diaria": 15.53,
+      "pronostico_5_dias": [
+        14.84,
+        16.96,
+        17.08,
+        14.6,
+        17.34
       ]
-    ]
-  }
+    },
+    "media": {
+      "order": [
+        2,
+        0,
+        2
+      ],
+      "seasonal_order": [
+        1,
+        1,
+        1,
+        5
+      ],
+      "aic": 1482.08,
+      "media_historica_diaria": 13.52,
+      "pronostico_5_dias": [
+        15.06,
+        14.47,
+        14.29,
+        13.31,
+        12.7
+      ]
+    },
+    "cierre": {
+      "order": [
+        0,
+        0,
+        2
+      ],
+      "seasonal_order": [
+        1,
+        1,
+        1,
+        5
+      ],
+      "aic": 1272.82,
+      "media_historica_diaria": 5.79,
+      "pronostico_5_dias": [
+        6.37,
+        4.98,
+        5.12,
+        7.1,
+        5.11
+      ]
+    }
+  },
+  "nota_metodologica": "Las métricas de churn se obtuvieron separando ventana de observación y ventana futura de 30 días para eliminar fuga de información, usando StratifiedKFold (k=5). Dado que el simulador asigna cliente_id de forma aleatoria uniforme, el ROC-AUC cercano a 0.5 refleja honestamente la ausencia de señal conductual artificial."
 }

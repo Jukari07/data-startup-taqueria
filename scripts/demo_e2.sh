@@ -3,13 +3,34 @@
 # demo_e2.sh — Demostración E2 de Ingesta, Cola, Limpieza y Visualización
 # Sube un archivo CSV de pedidos crudos a través de la API y verifica que el lote
 # sea procesado por el worker y aparezca en la zona clean en menos de 5 minutos.
+#
+# Requiere: API_TOKEN definido en el entorno (sin valor hardcodeado).
+# Uso:
+#   export API_TOKEN="tu_token_real_del_env"
+#   ./scripts/demo_e2.sh [ruta_csv]
 # ==============================================================================
 
 set -euo pipefail
 
 API_URL="${API_URL:-http://localhost:8000}"
-API_TOKEN="${API_TOKEN:-token_ingesta_secreto_cazuelitas}"
+
+# Seguridad: nunca usar token hardcodeado por defecto.
+# Si no está exportado en el shell, intentar cargarlo de .env si existe.
+if [ -z "${API_TOKEN:-}" ] && [ -f ".env" ]; then
+  API_TOKEN=$(grep -E '^API_TOKEN=' .env | head -n 1 | cut -d'=' -f2- | tr -d '\r"' || true)
+fi
+
+if [ -z "${API_TOKEN:-}" ]; then
+  echo "ERROR: La variable de entorno API_TOKEN no está definida."
+  echo "Defínela antes de ejecutar este script: export API_TOKEN=\"tu_token\""
+  exit 1
+fi
+
 CSV_SAMPLE="${1:-data/sample/pedidos_muestra.csv}"
+if [ ! -f "${CSV_SAMPLE}" ]; then
+  echo "ERROR: No se encontró el archivo CSV '${CSV_SAMPLE}'."
+  exit 1
+fi
 
 TIEMPO_INICIO=$(date +%s)
 LIMITE_SEGUNDOS=300 # 5 minutos
@@ -37,17 +58,30 @@ for i in {1..15}; do
 done
 
 # 2. Subir CSV de pedidos vía endpoint protegido /ingesta/csv
+# Termina de inmediato si la petición HTTP falla (código >= 400 o error de red).
 echo "2. Subiendo lote crudo a /ingesta/csv con X-API-Token..."
-RESPUESTA=$(curl -s -X POST "${API_URL}/ingesta/csv" \
-  -H "X-API-Token: ${API_TOKEN}" \
-  -F "archivo=@${CSV_SAMPLE}")
+ARCHIVO_RESP=$(mktemp)
+trap 'rm -f "${ARCHIVO_RESP}"' EXIT
 
-echo "Respuesta del servidor:"
+HTTP_CODE=$(curl -sS -o "${ARCHIVO_RESP}" -w "%{http_code}" -X POST "${API_URL}/ingesta/csv" \
+  -H "X-API-Token: ${API_TOKEN}" \
+  -F "archivo=@${CSV_SAMPLE}") || {
+    echo "ERROR: Falló la conexión al subir el archivo a ${API_URL}/ingesta/csv."
+    exit 1
+  }
+
+RESPUESTA=$(cat "${ARCHIVO_RESP}")
+echo "Respuesta del servidor (HTTP ${HTTP_CODE}):"
 echo "${RESPUESTA}"
 
-RUTA_RAW=$(echo "${RESPUESTA}" | grep -o '"ruta_raw":"[^"]*' | cut -d'"' -f4 || echo "")
+if [ "${HTTP_CODE}" -lt 200 ] || [ "${HTTP_CODE}" -ge 300 ]; then
+  echo "❌ ERROR: La subida falló con código HTTP ${HTTP_CODE}. Abortando de inmediato."
+  exit 1
+fi
+
+RUTA_RAW=$(echo "${RESPUESTA}" | grep -o '"path":"[^"]*' | cut -d'"' -f4 || echo "")
 if [ -z "${RUTA_RAW}" ]; then
-  echo "ADVERTENCIA: No se extrajo ruta_raw específica, usando monitoreo por lote."
+  echo "ADVERTENCIA: No se extrajo path específico, usando monitoreo por lote."
 fi
 
 # 3. Esperar a que el worker procese el mensaje de la cola
@@ -62,7 +96,7 @@ while true; do
     exit 1
   fi
 
-  # Validar existencia del archivo limpio en disco local o MinIO
+  # Validar existencia del archivo limpio en disco local
   if [ -f "data/clean/pedidos_clean.csv" ]; then
     TAMANO=$(wc -l < "data/clean/pedidos_clean.csv")
     if [ "$TAMANO" -gt 1 ]; then

@@ -2,12 +2,13 @@
 Módulo de ingeniería de features para los modelos ML de Taquería Las Cazuelitas.
 
 Funciones:
-- construir_features_churn(df_pedidos) → DataFrame con features por cliente
-- construir_serie_pedidos(df_pedidos, franja) → Series diaria para SARIMA
+- construir_features_churn(df_pedidos, dias_ventana_futura=30)
+    → DataFrame sin fuga de información (corte temporal estricto)
+- construir_serie_pedidos(df_pedidos, franja)
+    → Serie diaria de días operativos (martes a sábado) para SARIMA
 """
 
 import logging
-from datetime import date
 
 import pandas as pd
 
@@ -20,31 +21,34 @@ FRANJAS_HORARIAS = {
     "cierre": (11, 12),  # 11:00 – 12:00
 }
 
+# Días operativos de la taquería: martes (1) a sábado (5) en pandas dayofweek
+DIAS_OPERATIVOS_DOW = {1, 2, 3, 4, 5}
 
-def construir_features_churn(df_pedidos: pd.DataFrame) -> pd.DataFrame:
+
+def construir_features_churn(
+    df_pedidos: pd.DataFrame,
+    dias_ventana_futura: int = 30,
+) -> pd.DataFrame:
     """
-    Construye el dataset de features para el clasificador de riesgo de churn.
+    Construye el dataset de features para el clasificador de riesgo de churn
+    EVITANDO fuga de información (data leakage) mediante separación temporal:
 
-    Agrupa los pedidos por cliente y calcula:
-      - dias_sin_pedir   : días desde el último pedido hasta hoy
-      - total_pedidos    : número total de pedidos históricos
+      1. Ventana de observación: pedidos con fecha_hora <= fecha_corte
+         (fecha_corte = max_fecha - dias_ventana_futura).
+      2. Ventana futura (etiqueta): pedidos en (fecha_corte, max_fecha].
+         - en_riesgo = 1 si el cliente NO realizó ningún pedido en la ventana futura.
+         - en_riesgo = 0 si volvió a pedir en la ventana futura.
+
+    Features calculadas exclusivamente sobre la ventana de observación:
+      - dias_sin_pedir   : recencia al momento del corte (fecha_corte - ultimo_pedido_obs)
+      - total_pedidos    : número de pedidos en la ventana de observación
       - ticket_promedio  : gasto promedio por pedido (columna 'total')
-      - tipo_entrega_dominante : tipo de entrega más frecuente
+      - tipo_entrega_dominante : canal de entrega más frecuente
       - es_domicilio     : 1 si tipo_entrega_dominante == 'domicilio'
       - variedad         : número de productos distintos pedidos
-      - en_riesgo        : 1 si dias_sin_pedir > 30, 0 en caso contrario
-
-    Parámetros:
-        df_pedidos : DataFrame con columnas mínimas:
-                     ['pedido_id', 'cliente_id', 'fecha_hora',
-                      'tipo_entrega', 'total', 'producto_id']
-
-    Retorna:
-        DataFrame indexado por cliente_id con todas las features.
     """
-    # Verificar columnas mínimas permitiendo 'producto' o 'producto_id'
     cols_requeridas = {"cliente_id", "fecha_hora", "tipo_entrega", "total"}
-    cols_faltantes  = cols_requeridas - set(df_pedidos.columns)
+    cols_faltantes = cols_requeridas - set(df_pedidos.columns)
     if cols_faltantes:
         logger.error("Columnas faltantes en df_pedidos: %s", cols_faltantes)
         return pd.DataFrame()
@@ -54,70 +58,73 @@ def construir_features_churn(df_pedidos: pd.DataFrame) -> pd.DataFrame:
         logger.error("Se requiere 'producto_id' o 'producto' en df_pedidos.")
         return pd.DataFrame()
 
-    # Asegurar tipo datetime
     df = df_pedidos.copy()
     df["fecha_hora"] = pd.to_datetime(df["fecha_hora"])
-    # Fecha de referencia: máximo de la serie histórica para datasets cerrados
     max_fecha = df["fecha_hora"].max()
-    hoy = max_fecha + pd.Timedelta(days=1)
+    fecha_corte = max_fecha - pd.Timedelta(days=dias_ventana_futura)
 
-    # ── Agrupar por pedido para evitar duplicar por producto ──────────────────
-    # (un pedido puede tener varios productos → tomamos el primer registro por pedido)
-    pedidos_unicos = df.drop_duplicates(subset=["pedido_id", "cliente_id"]) if "pedido_id" in df.columns \
-                     else df.drop_duplicates(subset=["cliente_id", "fecha_hora"])
+    df_obs = df[df["fecha_hora"] <= fecha_corte].copy()
+    df_fut = df[df["fecha_hora"] > fecha_corte].copy()
 
-    # ── Último pedido por cliente ─────────────────────────────────────────────
+    if df_obs.empty:
+        logger.warning(
+            "Historial menor a %d días; no hay suficientes datos para corte temporal sin fuga.",
+            dias_ventana_futura,
+        )
+        return pd.DataFrame()
+
+    activos_en_ventana_futura = set(df_fut["cliente_id"].unique())
+
+    pedidos_unicos_obs = (
+        df_obs.drop_duplicates(subset=["pedido_id", "cliente_id"])
+        if "pedido_id" in df_obs.columns
+        else df_obs.drop_duplicates(subset=["cliente_id", "fecha_hora"])
+    )
+
     ultimo_pedido = (
-        pedidos_unicos
-        .groupby("cliente_id")["fecha_hora"]
+        pedidos_unicos_obs.groupby("cliente_id")["fecha_hora"]
         .max()
         .rename("ultimo_pedido")
     )
-
-    # ── Total de pedidos por cliente ──────────────────────────────────────────
     total_pedidos = (
-        pedidos_unicos
-        .groupby("cliente_id")["fecha_hora"]
+        pedidos_unicos_obs.groupby("cliente_id")["fecha_hora"]
         .count()
         .rename("total_pedidos")
     )
-
-    # ── Ticket promedio ───────────────────────────────────────────────────────
     ticket_prom = (
-        pedidos_unicos
-        .groupby("cliente_id")["total"]
+        pedidos_unicos_obs.groupby("cliente_id")["total"]
         .mean()
         .rename("ticket_promedio")
     )
-
-    # ── Tipo de entrega dominante ─────────────────────────────────────────────
     tipo_dominante = (
-        df.groupby("cliente_id")["tipo_entrega"]
+        df_obs.groupby("cliente_id")["tipo_entrega"]
         .agg(lambda x: x.mode().iloc[0] if not x.empty else "desconocido")
         .rename("tipo_entrega_dominante")
     )
-
-    # ── Variedad de productos ─────────────────────────────────────────────────
     variedad = (
-        df.groupby("cliente_id")[col_prod]
+        df_obs.groupby("cliente_id")[col_prod]
         .nunique()
         .rename("variedad")
     )
 
-    # ── Combinar todas las features ───────────────────────────────────────────
     df_feat = pd.concat(
         [ultimo_pedido, total_pedidos, ticket_prom, tipo_dominante, variedad],
         axis=1,
     )
 
-    # ── Features derivadas ────────────────────────────────────────────────────
-    df_feat["dias_sin_pedir"] = (hoy - df_feat["ultimo_pedido"]).dt.days
-    df_feat["es_domicilio"]   = (df_feat["tipo_entrega_dominante"] == "domicilio").astype(int)
-    df_feat["en_riesgo"]      = (df_feat["dias_sin_pedir"] > 30).astype(int)
+    # Recencia medida estrictamente hasta fecha_corte (sin ver la ventana futura)
+    df_feat["dias_sin_pedir"] = (fecha_corte - df_feat["ultimo_pedido"]).dt.days
+    df_feat["es_domicilio"] = (df_feat["tipo_entrega_dominante"] == "domicilio").astype(int)
+
+    # Etiqueta objetivo definida sobre la ventana futura independiente
+    df_feat["en_riesgo"] = (~df_feat.index.isin(activos_en_ventana_futura)).astype(int)
+    df_feat["fecha_corte"] = fecha_corte
 
     logger.info(
-        "Features de churn construidas: %d clientes, %.1f%% en riesgo",
-        len(df_feat), 100 * df_feat["en_riesgo"].mean(),
+        "Features de churn sin fuga (corte=%s): %d clientes, %.1f%% en riesgo futuro",
+        fecha_corte.date(),
+        len(df_feat),
+        100 * df_feat["en_riesgo"].mean(),
     )
     return df_feat.reset_index()
 
@@ -127,17 +134,11 @@ def construir_serie_pedidos(
     franja: str = "manana",
 ) -> pd.Series:
     """
-    Construye una serie temporal diaria de conteo de pedidos para una franja horaria.
+    Construye una serie temporal de conteo de pedidos únicos para una franja horaria,
+    filtrada estrictamente a los días operativos de la taquería (martes a sábado).
 
-    Filtra los pedidos que caen dentro del rango horario de la franja indicada,
-    agrupa por día y cuenta. Los días sin pedidos se rellenan con 0.
-
-    Parámetros:
-        df_pedidos : DataFrame con al menos ['fecha_hora'] (datetime)
-        franja     : 'manana', 'media' o 'cierre'
-
-    Retorna:
-        pd.Series indexada por fecha (DatetimeIndex diario) con conteos.
+    Domingo y lunes permanecen cerrados y no se incluyen en la serie de entrenamiento,
+    de modo que el ciclo semanal es exactamente s=5 días operativos.
     """
     if franja not in FRANJAS_HORARIAS:
         raise ValueError(
@@ -157,24 +158,28 @@ def construir_serie_pedidos(
         logger.warning("Sin datos para franja '%s'", franja)
         return pd.Series(dtype=float)
 
-    # Extraer solo la fecha (sin hora)
     df_franja["fecha"] = df_franja["fecha_hora"].dt.normalize()
 
-    # Contar pedidos únicos por día
     if "pedido_id" in df_franja.columns:
         serie_diaria = df_franja.groupby("fecha")["pedido_id"].nunique()
     else:
         serie_diaria = df_franja.groupby("fecha").size()
 
     serie_diaria.index = pd.DatetimeIndex(serie_diaria.index)
-    serie_diaria.name  = f"pedidos_{franja}"
 
-    # Rellenar fechas sin pedidos con 0 (rango completo)
-    rango_completo = pd.date_range(serie_diaria.index.min(), serie_diaria.index.max(), freq="D")
-    serie_diaria   = serie_diaria.reindex(rango_completo, fill_value=0)
+    # Rellenar todo el rango calendario y conservar SOLO martes a sábado
+    rango_completo = pd.date_range(
+        serie_diaria.index.min(), serie_diaria.index.max(), freq="D"
+    )
+    serie_diaria = serie_diaria.reindex(rango_completo, fill_value=0)
+    serie_operativa = serie_diaria[serie_diaria.index.dayofweek.isin(DIAS_OPERATIVOS_DOW)].copy()
+    serie_operativa.name = f"pedidos_{franja}"
 
     logger.info(
-        "Serie '%s': %d días, media=%.1f, máx=%d pedidos/día",
-        franja, len(serie_diaria), serie_diaria.mean(), serie_diaria.max(),
+        "Serie operativa '%s' (Mar-Sáb): %d días, media=%.1f, máx=%d pedidos/día",
+        franja,
+        len(serie_operativa),
+        serie_operativa.mean(),
+        serie_operativa.max(),
     )
-    return serie_diaria
+    return serie_operativa
